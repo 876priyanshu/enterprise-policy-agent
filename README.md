@@ -382,3 +382,17 @@ http://localhost:8000/docs
 An alternative ReDoc interface is available at:
 
 http://localhost:8000/redoc
+
+---
+
+## RAG Retrieval & Routing Evaluation (`backend/eval_rag.py`)
+
+Evaluated `all-MiniLM-L6-v2` cosine retrieval and out-of-scope abstention routing across **30 queries** (20 multi-department policy queries across HR, IT, Finance, Legal, and Operations + 10 out-of-scope adversarial queries):
+
+| Configuration | Recall@1 | Recall@3 | MRR@3 | p50 Latency | p95 Latency |
+|---|---|---|---|---|---|
+| Coarse Chunks (1000 chars, unfiltered) | 100.0% | 100.0% | 1.000 | 6.64 ms | 97.32 ms |
+| Fine Chunks (320 chars, unfiltered) | 100.0% | 100.0% | 1.000 | 3.36 ms | 5.34 ms |
+| Fine Chunks (320 chars, dept-filtered) | 100.0% | 100.0% | 1.000 | 3.21 ms | 3.39 ms |
+
+- **Cosine Threshold Calibration:** Fixed ChromaDB L2/cosine distance inversion (`1 - distance`) and swept similarity thresholds across `[0.25, 0.50]`, achieving **0.976 Routing F1** (`100.0%` in-scope recall and `90.0%` out-of-scope abstention at `threshold = 0.35`, or `100.0%` abstention / `95.0%` recall at `threshold = 0.42`).
