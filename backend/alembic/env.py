@@ -11,13 +11,15 @@ from app.models.user import User
 from app.models.policy import Policy
 from app.core.database import Base
 
+# Import your Base and models
+from app.core.database import Base
+from app.models.user import User 
+#imported it before target_metadata resolving error
+
 target_metadata = Base.metadata
 # Add your project root to the Python path
 sys.path.insert(0, os.path.realpath(os.path.join(os.path.dirname(__file__), '..')))
 
-# Import your Base and models
-from app.core.database import Base
-from app.models.user import User 
 
 # Set the target metadata (this replaces target_metadata = None)
 target_metadata = Base.metadata
