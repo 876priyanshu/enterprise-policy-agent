@@ -55,3 +55,4 @@ htmlcov/
 Thumbs.db
 ehthumbs.db
 Desktop.inibackend/venv/
+backend/chroma_data/

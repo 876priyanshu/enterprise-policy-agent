@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from openai import OpenAI
 from typing import List, Optional
 from sqlalchemy.orm import Session
+import re # add for new chunking method
 
 # Assuming you have a dependency that yields a DB session:
 from app.core.database import get_db 
@@ -24,7 +25,7 @@ groq_client = OpenAI(
 
 # 1. Fetch environment variables with local fallbacks
 CHROMA_HOST = os.getenv("CHROMA_HOST", "localhost")
-CHROMA_PORT = os.getenv("CHROMA_PORT", "8000")
+CHROMA_PORT = os.getenv("CHROMA_PORT", "8002")
 
 class ChatMessage(BaseModel):
     role: str  # 'user' or 'assistant'
@@ -39,7 +40,8 @@ class QueryRequest(BaseModel):
 try:
     chroma_client = chromadb.HttpClient(
         host=CHROMA_HOST,
-        port=CHROMA_PORT
+        # port=CHROMA_PORT
+        port=int(CHROMA_PORT)
     )
     logger.info(f"Successfully connected to ChromaDB at {CHROMA_HOST}:{CHROMA_PORT}")
 except Exception as e:
@@ -105,17 +107,48 @@ async def upload_document(file: UploadFile = File(...)):
             detail=f"Failed to process document: {str(e)}"
         )
 
-def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 200) -> list[str]:
-    """Splits text into overlapping chunks for better retrieval context."""
-    chunks = []
-    start = 0
-    text_length = len(text)
+# def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 200) -> list[str]:
+#     """Splits text into overlapping chunks for better retrieval context."""
+#     chunks = []
+#     start = 0
+#     text_length = len(text)
     
-    while start < text_length:
-        end = start + chunk_size
-        chunks.append(text[start:end])
-        start += chunk_size - overlap
+#     while start < text_length:
+#         end = start + chunk_size
+#         chunks.append(text[start:end])
+#         start += chunk_size - overlap
         
+#     return chunks
+
+
+
+def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 200) -> list[str]:
+    """Splits text recursively on paragraphs, then sentences, preserving complete thoughts."""
+    # Split into paragraphs or sentences first
+    units = re.split(r'(\n\n+|\. )', text)
+    # Re-attach punctuation/delimiters to the preceding unit
+    sentences = []
+    for i in range(0, len(units) - 1, 2):
+        sentences.append(units[i] + units[i + 1])
+    if len(units) % 2 == 1 and units[-1].strip():
+        sentences.append(units[-1])
+
+    chunks = []
+    current_chunk = ""
+
+    for sentence in sentences:
+        if len(current_chunk) + len(sentence) <= chunk_size:
+            current_chunk += sentence
+        else:
+            if current_chunk.strip():
+                chunks.append(current_chunk.strip())
+            # Keep trailing overlap from the previous chunk
+            overlap_text = current_chunk[-overlap:] if overlap > 0 else ""
+            current_chunk = overlap_text + sentence
+
+    if current_chunk.strip():
+        chunks.append(current_chunk.strip())
+
     return chunks
 
 @router.post("/query")
@@ -170,7 +203,7 @@ async def query_documents(
     try:
         chat_completion = groq_client.chat.completions.create(
             messages=messages,
-            model="llama-3.1-8b-instant", 
+            model="openai/gpt-oss-20b", # model="llama-3.1-8b-instant",  llama depreceated
             temperature=0.1, 
         )
         
@@ -190,4 +223,34 @@ async def query_documents(
         raise HTTPException(
             status_code=500,
             detail=f"LLM Generation failed: {str(e)}"
+        )
+
+@router.get("/")
+@router.get("")
+async def list_documents(current_user: dict = Depends(get_current_user)):
+    try:
+        data = collection.get(include=["metadatas"])
+        metadatas = data.get("metadatas") or []
+
+        counts: dict[str, int] = {}
+        for meta in metadatas:
+            if not isinstance(meta, dict):
+                continue
+            name = meta.get("filename") or meta.get("source")
+            if name:
+                counts[name] = counts.get(name, 0) + 1
+
+        documents = [
+            {"filename": name, "chunks": count}
+            for name, count in sorted(counts.items())
+        ]
+        return {
+            "documents": sorted(counts.keys()),
+            "items": documents,
+        }
+    except Exception as e:
+        logger.exception(f"Failed to list indexed documents: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to list indexed documents.",
         )
