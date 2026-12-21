@@ -126,6 +126,7 @@ import React from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { LoginPage } from './pages/LoginPage';
 import { DashboardPage } from './pages/DashboardPage';
+import { Policies } from './pages/Policies';
 
 interface ProtectedRouteProps {
   children: React.ReactElement;
@@ -152,6 +153,14 @@ export function App() {
           element={
             <ProtectedRoute>
               <DashboardPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/policies"
+          element={
+            <ProtectedRoute>
+              <Policies />
             </ProtectedRoute>
           }
         />
