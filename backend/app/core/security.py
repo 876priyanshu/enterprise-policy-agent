@@ -3,6 +3,7 @@ import os
 from datetime import datetime, timedelta
 from passlib.context import CryptContext
 import jwt
+from datetime import datetime, timedelta, timezone
 
 # 1. Password Hashing Setup (Equivalent to bcrypt)
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
@@ -20,7 +21,8 @@ def get_password_hash(password):
 
 def create_access_token(data: dict):
     to_encode = data.copy()
-    expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    now = datetime.now(timezone.utc)
+    expire = now + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     to_encode.update({"exp": expire})
     
     # Equivalent to jwt.sign(payload, secret, { expiresIn })
