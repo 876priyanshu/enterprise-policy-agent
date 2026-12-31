@@ -36,7 +36,7 @@ def register(user: UserCreate, db: Session = Depends(get_db)):
     # Check if the user already exists
     existing_user = db.query(User).filter(User.email == user.email).first()
     if existing_user:
-        raise HTTPException(status_code=400, detail="Username already registered")
+        raise HTTPException(status_code=400, detail="Email already registered")
     
     # Hash the password and save the new user
     hashed_pwd = get_password_hash(user.password)
@@ -52,7 +52,7 @@ def register(user: UserCreate, db: Session = Depends(get_db)):
 
 # LOGIN ENDPOINT
 @router.post("/login")
-async def login(
+def login(
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: Session = Depends(get_db)
 ):

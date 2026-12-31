@@ -3,7 +3,8 @@ os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-
+import re
+from rank_bm25 import BM25Okapi
 import time
 import numpy as np
 from sentence_transformers import SentenceTransformer
@@ -133,6 +134,28 @@ POLICY_DOCS = [
         ),
     },
     {
+        "doc_id": "HR-LEAVE-2025",
+        "department": "HR",
+        "category": "Leave",
+        "filename": "hr_annual_leave_policy_2025.pdf",
+        "text": (
+            "Annual Paid Time Off (PTO) Policy (2025 Edition — Archived): Full-time employees accrued 20 days "
+            "of paid annual leave per calendar year with a carryover cap of 5 days. Excess days lapsed on December 31. "
+            "Superseded by HR-LEAVE-01 for 2026."
+        ),
+    },
+    {
+        "doc_id": "HR-LEAVE-INDIA-04",
+        "department": "HR",
+        "category": "Leave",
+        "filename": "hr_india_leave_policy_2026.pdf",
+        "text": (
+            "India Office Annual Leave Policy (2026): Full-time employees in India accrue 18 earned leave days "
+            "plus 12 casual/sick leave days per year. Up to 30 earned leave days may be encashed or carried forward "
+            "under policy code HR-LEAVE-INDIA-04."
+        ),
+    },
+    {
         "doc_id": "OPS-FAC-01",
         "department": "Operations",
         "category": "Facilities",
@@ -178,6 +201,11 @@ EVAL_QUERIES = [
     {"q": "What is the current repo rate set by the Reserve Bank of India?", "target": None, "dept": None},
     {"q": "How do you implement Dijkstra's shortest path algorithm in C++?", "target": None, "dept": None},
     {"q": "What are the Michelin-starred restaurants near downtown San Francisco?", "target": None, "dept": None},
+    # Exact-ID, version, and region disambiguation queries
+    {"q": "What does policy FIN-PROC-02 require for SaaS purchases above $25,000?", "target": "FIN-PROC-02", "dept": "Finance"},
+    {"q": "Under the archived 2025 PTO policy (HR-LEAVE-2025), how many days could be carried over?", "target": "HR-LEAVE-2025", "dept": "HR"},
+    {"q": "For India office employees, how many casual/sick leave days are granted under HR-LEAVE-INDIA-04?", "target": "HR-LEAVE-INDIA-04", "dept": "HR"},
+    {"q": "What email address should receive suspected phishing reports in IT-SEC-02?", "target": "IT-SEC-02", "dept": "IT"},
 ]
 
 
@@ -217,17 +245,85 @@ class CosineVectorStore:
             "distances": [float(1.0 - sims[i]) for i in top_idx],
         }
 
+def simple_tokenize(text: str) -> list[str]:
+    # Lowercase and keep alphanumeric tokens + hyphenated policy codes (e.g. fin-proc-02)
+    return re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", text.lower())
 
-def evaluate_retrieval(store, use_dept_filter=False, k=3):
+
+class HybridVectorStore(CosineVectorStore):
+    """Combines dense cosine similarity with BM25 lexical search via RRF."""
+
+    def __init__(self, model, chunk_size=320, overlap=60, rrf_k=60):
+        super().__init__(model, chunk_size=chunk_size, overlap=overlap)
+        self.rrf_k = rrf_k
+        # Include doc_id + filename in BM25 text so exact policy ID queries hit reliably
+        tokenized_corpus = [
+            simple_tokenize(f"{m['doc_id']} {m['filename']} {doc}")
+            for doc, m in zip(self.docs, self.metas)
+        ]
+        self.bm25 = BM25Okapi(tokenized_corpus)
+
+    def query_hybrid(self, query_text, n_results=3, candidate_k=15, department=None):
+        # 1. Dense ranking
+        q_emb = self.model.encode([query_text], normalize_embeddings=True)[0]
+        dense_sims = self.emb @ q_emb
+
+        # 2. BM25 lexical ranking
+        bm25_scores = self.bm25.get_scores(simple_tokenize(query_text))
+
+        # Apply department mask to both retrievers if specified
+        if department is not None:
+            mask = np.array([m["department"] == department for m in self.metas])
+            dense_sims = np.where(mask, dense_sims, -2.0)
+            bm25_scores = np.where(mask, bm25_scores, -1.0)
+
+        dense_order = np.argsort(-dense_sims)[:candidate_k]
+        bm25_order = np.argsort(-bm25_scores)[:candidate_k]
+
+        # 3. Reciprocal Rank Fusion (1-based rank)
+        rrf_scores = {}
+        for rank, idx in enumerate(dense_order, start=1):
+            rrf_scores[int(idx)] = rrf_scores.get(int(idx), 0.0) + 1.0 / (self.rrf_k + rank)
+
+        for rank, idx in enumerate(bm25_order, start=1):
+            # Ignore chunks with zero keyword overlap
+            if bm25_scores[idx] <= 0:
+                continue
+            rrf_scores[int(idx)] = rrf_scores.get(int(idx), 0.0) + 1.0 / (self.rrf_k + rank)
+
+        fused_idx = sorted(rrf_scores.keys(), key=lambda i: rrf_scores[i], reverse=True)[:n_results]
+
+        return {
+            "metadatas": [self.metas[i] for i in fused_idx],
+            "similarities": [float(dense_sims[i]) for i in fused_idx],
+            "distances": [float(1.0 - dense_sims[i]) for i in fused_idx],
+            "rrf_scores": [float(rrf_scores[i]) for i in fused_idx],
+        }
+    
+def evaluate_retrieval(store, use_dept_filter=False, mode="dense", k=3, runs=3):
     in_scope = [item for item in EVAL_QUERIES if item["target"] is not None]
     r1_hits, rk_hits, mrr_scores, ndcg_scores, latencies_ms = [], [], [], [], []
 
+    # Warmup pass (excluded from timing)
+    for item in in_scope[:3]:
+        if mode == "hybrid":
+            store.query_hybrid(item["q"], n_results=max(k, 10))
+        else:
+            store.query(item["q"], n_results=max(k, 10))
+
     for item in in_scope:
         dept = item["dept"] if use_dept_filter else None
-        t0 = time.perf_counter()
-        res = store.query(item["q"], n_results=k, department=dept)
-        latencies_ms.append((time.perf_counter() - t0) * 1000.0)
 
+        # Average latency across `runs` repetitions
+        t0 = time.perf_counter()
+        for _ in range(runs):
+            if mode == "hybrid":
+                res = store.query_hybrid(item["q"], n_results=max(k, 10), department=dept)
+            else:
+                res = store.query(item["q"], n_results=max(k, 10), department=dept)
+        latencies_ms.append(((time.perf_counter() - t0) * 1000.0) / runs)
+
+        # Deduplicate doc_id AFTER over-fetching (max(k, 10))
         seen = []
         for m in res["metadatas"]:
             if m["doc_id"] not in seen:
@@ -299,20 +395,23 @@ def main():
     model = SentenceTransformer("all-MiniLM-L6-v2")
 
     store_coarse = CosineVectorStore(model, chunk_size=1000, overlap=200)
+    store_hybrid = HybridVectorStore(model, chunk_size=320, overlap=60)
     store_fine = CosineVectorStore(model, chunk_size=320, overlap=60)
 
     print("\n" + "=" * 72)
     print("1. RAG RETRIEVAL ABLATION (30 QUERIES ACROSS 6 DEPARTMENTS)")
     print("=" * 72)
     configs = [
-        (f"Coarse Chunks (1000c, {len(store_coarse.docs)} chunks) - Unfiltered", store_coarse, False),
-        (f"Fine Chunks   (320c,  {len(store_fine.docs)} chunks) - Unfiltered", store_fine, False),
-        (f"Fine Chunks   (320c,  {len(store_fine.docs)} chunks) - Dept Filtered", store_fine, True),
+        (f"Coarse Dense (1000c, {len(store_coarse.docs)} chunks) - Unfiltered", store_coarse, False, "dense"),
+        (f"Fine Dense   (320c,  {len(store_fine.docs)} chunks) - Unfiltered",   store_fine,   False, "dense"),
+        (f"Fine Dense   (320c,  {len(store_fine.docs)} chunks) - Dept Filter",  store_fine,   True,  "dense"),
+        (f"Fine Hybrid  (320c,  {len(store_hybrid.docs)} chunks) - RRF Unfilt", store_hybrid, False, "hybrid"),
+        (f"Fine Hybrid  (320c,  {len(store_hybrid.docs)} chunks) - RRF Dept",   store_hybrid, True,  "hybrid"),
     ]
     print(f"{'Configuration':<50} | {'R@1':>6} | {'R@3':>6} | {'MRR@3':>6} | {'nDCG@3':>6} | {'p50 ms':>6} | {'p95 ms':>6}")
     print("-" * 102)
-    for label, st, use_flt in configs:
-        m = evaluate_retrieval(st, use_dept_filter=use_flt, k=3)
+    for label, st, use_flt, mode in configs:
+        m = evaluate_retrieval(st, use_dept_filter=use_flt, mode=mode, k=3)
         print(
             f"{label:<50} | {m['R@1']:5.1f}% | {m['R@3']:5.1f}% | "
             f"{m['MRR@3']:6.3f} | {m['nDCG@3']:6.3f} | {m['p50_ms']:6.2f} | {m['p95_ms']:6.2f}"

@@ -4,12 +4,12 @@ from datetime import datetime, timedelta, timezone
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
-
+from app.core.config import settings
 from app.core.database import get_db
 from app.models.user import User
 
 # In production, these should be loaded from your .env file
-SECRET_KEY = os.getenv("JWT_SECRET", "super-secret-development-key")
+SECRET_KEY = settings.secret_key
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 30
 
